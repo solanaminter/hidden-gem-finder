@@ -131,19 +131,26 @@ def run_g2(seeds, herd_fracs=(0.0, 0.2, 0.4, 0.6, 0.8), pareto_alpha=2.05,
     agg = {}  # (frac, det) -> prec list, cascade list
     for frac in herd_fracs:
         mix = {"herd": frac, "independent": 1.0 - frac}
-        for det in ("naive", "gem"):
-            precs, cascs = [], []
-            for seed in seeds:
-                world, scouts, snaps = simulate(seed, mix=mix, pareto_alpha=pareto_alpha,
-                                                eval_noise_scale=noise_scale)
-                gems = world.true_gems()
+        dets = ("naive", "gem")
+        precs = {det: [] for det in dets}
+        det_rows = {det: [] for det in dets}
+        cascs = []
+        for seed in seeds:
+            world, _, snaps = simulate(seed, mix=mix, pareto_alpha=pareto_alpha,
+                                       eval_noise_scale=noise_scale)
+            gems = world.true_gems()
+            cascs.append(M.cascade_size(world))
+            for det in dets:
                 final = detector_scores(det, *snaps[-1][1:])
-                precs.append(M.precision_at_k(final, gems, K))
-                cascs.append(M.cascade_size(world))
-                rows.append({"experiment": "g2_" + tag, "herd_frac": frac, "detector": det,
-                             "seed": seed, "precision@10": precs[-1], "cascade_size": cascs[-1],
-                             "pareto_alpha": pareto_alpha, "noise_scale": noise_scale})
-            agg[(frac, det)] = (np.mean(precs), np.std(precs), np.mean(cascs), np.std(cascs))
+                prec = M.precision_at_k(final, gems, K)
+                precs[det].append(prec)
+                det_rows[det].append({"experiment": "g2_" + tag, "herd_frac": frac, "detector": det,
+                                      "seed": seed, "precision@10": prec, "cascade_size": cascs[-1],
+                                      "pareto_alpha": pareto_alpha, "noise_scale": noise_scale})
+        cascade_mean, cascade_std = np.mean(cascs), np.std(cascs)
+        for det in dets:
+            rows.extend(det_rows[det])
+            agg[(frac, det)] = (np.mean(precs[det]), np.std(precs[det]), cascade_mean, cascade_std)
     write_csv(os.path.join(RES, f"g2_herd_{tag}.csv"), rows)
     if tag == "main":
         fig, axes = plt.subplots(1, 2, figsize=(11, 4))
@@ -435,13 +442,12 @@ def run_g7(seeds, n_rounds=80, shift_at=40, window=10):
                 obs = world.observations()
                 hist = {s.id: s.history for s in scouts}
                 gems = world.true_gems()
-                adapt.fit(obs, hist)
+                F = adapt._feature_matrix(obs, hist)
+                adapt._fit_features(obs, F)
                 if fixed_w is None:
                     fixed_w = adapt.w.copy()
                     fixed_mu, fixed_sd = adapt._mu.copy(), adapt._sd.copy()
-                s_ad = adapt.predict(obs, hist)
-                F = np.stack([D.compute_features(obs, hist)[k]
-                              for k in D.AdaptiveDetector.FEATURES], axis=1)
+                s_ad = adapt._predict_features(F)
                 s_fx = ((F - fixed_mu) / fixed_sd) @ fixed_w
                 pa = M.precision_at_k(s_ad, gems, K)
                 pf = M.precision_at_k(s_fx, gems, K)
