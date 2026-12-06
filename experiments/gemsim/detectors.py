@@ -144,16 +144,18 @@ class AdaptiveDetector:
         self.ridge = ridge
         self.w = None
 
-    def _design(self, obs, histories):
+    def _feature_matrix(self, obs, histories):
         f = compute_features(obs, histories)
-        F = np.stack([f[k] for k in self.FEATURES], axis=1)
+        return np.stack([f[k] for k in self.FEATURES], axis=1)
+
+    def fit(self, obs, histories):
+        return self._fit_features(obs, self._feature_matrix(obs, histories))
+
+    def _fit_features(self, obs, F):
         # Standardize columns for stable ridge (using current-window stats).
         mu = F.mean(axis=0)
         sd = F.std(axis=0) + 1e-9
-        return (F - mu) / sd, mu, sd
-
-    def fit(self, obs, histories):
-        Fz, mu, sd = self._design(obs, histories)
+        Fz = (F - mu) / sd
         y = obs["reuse"] / (1.0 + obs["attention"])  # stable proxy target
         mask = obs["attention"] >= 3  # need minimal exposure (ASSUMED)
         Fm = Fz[mask]
@@ -164,8 +166,9 @@ class AdaptiveDetector:
         return self
 
     def predict(self, obs, histories):
-        Fz, _, _ = self._design(obs, histories)
+        return self._predict_features(self._feature_matrix(obs, histories))
+
+    def _predict_features(self, F):
         # Re-standardize with fit-time stats for comparability.
-        F = np.stack([compute_features(obs, histories)[k] for k in self.FEATURES], axis=1)
         Fz = (F - self._mu) / self._sd
         return Fz @ self.w

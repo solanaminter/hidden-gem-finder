@@ -5,7 +5,30 @@ predict others' evals (independence-dependent, for SP elicitation),
 re-use privately (revealed preference, no public trace), and optionally
 broadcast (feeds herd visibility / cascades).
 """
+from functools import lru_cache
+
 import numpy as np
+
+
+@lru_cache(maxsize=2048)
+def _wilson_lb(stars):
+    s = np.asarray(stars, dtype=float)
+    nn = len(s)
+    if nn == 0:
+        return 0.0
+    phat = float(np.mean(s >= 4.0))
+    z = 1.96  # 95% Wilson lower bound; crowd-lore-brief A3
+    return (phat + z * z / (2 * nn)
+            - z * np.sqrt(phat * (1 - phat) / nn + z * z / (4 * nn * nn))) / (1 + z * z / nn)
+
+
+@lru_cache(maxsize=2048)
+def _rating_std(stars):
+    return float(np.std(stars))
+
+
+def _clip_scalar(value, lower, upper):
+    return min(max(float(value), lower), upper)
 
 
 class Scout:
@@ -30,16 +53,6 @@ class Scout:
         # ASSUMED: sigma in [0.15, 1.05].
         return 0.15 + 0.9 * (1.0 - self.expertise)
 
-    def _wilson_lb(self, stars):
-        s = np.asarray(stars, dtype=float)
-        nn = len(s)
-        if nn == 0:
-            return 0.0
-        phat = float(np.mean(s >= 4.0))
-        z = 1.96  # 95% Wilson lower bound; crowd-lore-brief A3
-        return (phat + z * z / (2 * nn)
-                - z * np.sqrt(phat * (1 - phat) / nn + z * z / (4 * nn * nn))) / (1 + z * z / nn)
-
     def sample(self, world, rng, leaderboard_visible=True):
         """Return list of candidate indices to evaluate this round."""
         n = world.n
@@ -61,10 +74,9 @@ class Scout:
             # Curator: best Wilson lower bound among low-attention items
             # with public evals (Cheng et al. 2014 early-adopter logic).
             obs_thresh = np.quantile(attn, 0.25)
-            cands = [i for i in range(n) if attn[i] <= obs_thresh and len(world.stars[i]) > 0]
-            if not cands:
-                cands = [i for i in range(n) if attn[i] <= obs_thresh]
-            scored = sorted(((self._wilson_lb(world.stars[i]), i) for i in cands), reverse=True)
+            obscure = np.flatnonzero(attn <= obs_thresh).tolist()
+            cands = [i for i in obscure if len(world.stars[i]) > 0] or obscure
+            scored = sorted(((_wilson_lb(tuple(world.stars[i])), i) for i in cands), reverse=True)
             picks = [i for _, i in scored[:k]]
             while len(picks) < k:  # pad with random obscure
                 j = int(rng.integers(0, n))
@@ -75,9 +87,9 @@ class Scout:
             # Hunt disagreement: high eval variance at low attention.
             scored = []
             for i in range(n):
-                s = np.array(world.stars[i])
-                if len(s) >= 2:
-                    scored.append((float(np.std(s)) / (1.0 + attn[i]), i))
+                stars = world.stars[i]
+                if len(stars) >= 2:
+                    scored.append((_rating_std(tuple(stars)) / (1.0 + attn[i]), i))
             scored.sort(reverse=True)
             picks = [i for _, i in scored[:k]]
             while len(picks) < k:
@@ -91,7 +103,7 @@ class Scout:
         """Experience (private, uncontaminated) + report (possibly hype-shifted)
         + second-order prediction (SP elicitation, Prelec et al. 2017)."""
         sigma = self._eval_noise_sigma() * world.eval_noise_scale
-        experienced = float(np.clip(world._star_mean[i] + rng.normal(0, sigma), 1, 5))
+        experienced = _clip_scalar(world._star_mean[i] + rng.normal(0, sigma), 1.0, 5.0)
         # Reported eval: post-shift, hype contaminates stated ratings
         # proportional to attention (social desirability). Experience is not.
         # PLUS conformity: low-independence scouts pull their reported eval
@@ -100,12 +112,12 @@ class Scout:
         pub = np.array(world.stars[i])
         public_mean = float(np.mean(pub)) if len(pub) > 0 else 3.0
         conform = (1.0 - self.independence) * 0.5 * (public_mean - experienced)
-        reported = round(float(np.clip(experienced + world.hype_bias(i) + conform, 1, 5)), 1)
+        reported = round(_clip_scalar(experienced + world.hype_bias(i) + conform, 1.0, 5.0), 1)
         minority_gap = max(0.0, experienced - public_mean)
         obscure = 1.0 if world.attention[i] <= np.median(world.attention) else 0.0
         pred = reported - self.independence * obscure * minority_gap * 0.6
         pred += rng.normal(0, 0.3)  # ASSUMED elicitation noise
-        pred = round(float(np.clip(pred, 1, 5)), 1)
+        pred = round(_clip_scalar(pred, 1.0, 5.0), 1)
         return experienced, reported, pred
 
     def act(self, world, i, experienced, reported, pred, rng):
@@ -114,7 +126,7 @@ class Scout:
         self.history[i] += 1
         # Private re-use: revealed preference. Quiet, no public trace.
         # ASSUMED: p rises with experienced quality.
-        p_reuse = float(np.clip(0.08 + 0.40 * (experienced - 3.0), 0.0, 0.75))
+        p_reuse = _clip_scalar(0.08 + 0.40 * (experienced - 3.0), 0.0, 0.75)
         if rng.random() < p_reuse:
             world.record_reuse(i)
         # Broadcast: sociability-gated endorsement -> feeds herd visibility.
